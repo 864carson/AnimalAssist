@@ -9,6 +9,8 @@ const configurePassport = require('./config/passport');
 const authRoutes = require('./routes/auth');
 const tenantRoutes = require('./routes/tenant');
 const userRoutes = require('./routes/user');
+const customerRoutes = require('./routes/customer');
+const opportunityRoutes = require('./routes/opportunity');
 
 /**
  * Builds and returns the Express app without starting a listener, so tests
@@ -41,6 +43,8 @@ function createApp() {
   app.use('/auth', authRoutes);
   app.use('/tenants', tenantRoutes);
   app.use('/users', userRoutes);
+  app.use('/customers', customerRoutes);
+  app.use('/opportunities', opportunityRoutes);
 
   // 404 handler
   app.use((req, res) => {

@@ -1,6 +1,8 @@
 require('../helpers/setup');
 const { requireAuth } = require('../../src/middleware/auth');
 const { signToken } = require('../../src/utils/jwt');
+const { reset } = require('../../src/models/db');
+const TokenBlocklist = require('../../src/models/TokenBlocklist');
 
 function mockRes() {
   const res = {};
@@ -76,5 +78,21 @@ describe('requireAuth middleware', () => {
     requireAuth(req, res, next);
 
     expect(next).toHaveBeenCalled();
+  });
+
+  test('rejects a token whose jti has been revoked (logged out)', () => {
+    reset();
+    const token = signToken({ userId: 'u1', tenantId: 't1' });
+    const { jti } = require('../../src/utils/jwt').verifyToken(token);
+    TokenBlocklist.revoke(jti, new Date(Date.now() + 60_000).toISOString());
+
+    const req = { headers: { authorization: `Bearer ${token}` } };
+    const res = mockRes();
+    const next = jest.fn();
+
+    requireAuth(req, res, next);
+
+    expect(res.status).toHaveBeenCalledWith(401);
+    expect(next).not.toHaveBeenCalled();
   });
 });

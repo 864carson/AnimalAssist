@@ -44,4 +44,37 @@ describe('TenantRepository', () => {
 
     expect(TenantRepository.list()).toHaveLength(2);
   });
+
+  test('update() changes name and slug', () => {
+    const tenant = TenantRepository.create({ name: 'Acme Inc', slug: 'acme' });
+    const updated = TenantRepository.update(tenant.id, { name: 'Acme Corp', slug: 'acme-corp' });
+
+    expect(updated.name).toBe('Acme Corp');
+    expect(updated.slug).toBe('acme-corp');
+    expect(TenantRepository.findBySlug('acme')).toBeNull();
+    expect(TenantRepository.findBySlug('acme-corp')).toEqual(updated);
+  });
+
+  test('update() rejects a slug already used by another tenant', () => {
+    TenantRepository.create({ name: 'Acme', slug: 'acme' });
+    const other = TenantRepository.create({ name: 'Other', slug: 'other' });
+
+    expect(() => TenantRepository.update(other.id, { slug: 'acme' })).toThrow(/already in use/);
+  });
+
+  test('update() throws for an unknown tenant', () => {
+    expect(() => TenantRepository.update('missing', { name: 'X' })).toThrow(/not found/i);
+  });
+
+  test('remove() deletes a tenant and frees its slug', () => {
+    const tenant = TenantRepository.create({ name: 'Acme', slug: 'acme' });
+
+    expect(TenantRepository.remove(tenant.id)).toBe(true);
+    expect(TenantRepository.findById(tenant.id)).toBeNull();
+    expect(TenantRepository.findBySlug('acme')).toBeNull();
+  });
+
+  test('remove() returns false for an unknown tenant', () => {
+    expect(TenantRepository.remove('missing')).toBe(false);
+  });
 });

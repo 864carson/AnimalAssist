@@ -14,16 +14,53 @@ Built to be extended, not to be a finished product.
 
 ## How multi-tenancy works
 
-- Every `User` record has a `tenantId`. The same email or OAuth identity can
-  exist independently in two different tenants.
-- Tenants are resolved per-request by `src/middleware/tenantResolver.js`,
-  either from an `x-tenant-id` header (default, good for APIs/testing) or
-  from a subdomain (`acme.yourapp.com`) — set `TENANT_RESOLUTION=subdomain`.
-- JWTs embed `tenantId`. `requireAuth` middleware rejects a token whose
-  `tenantId` doesn't match the resolved tenant, so a token minted for one
-  tenant can never be reused against another.
+- Every `User` has a `tenantId` and a `role` (`owner` | `admin` | `member`).
+  The first user ever created for a tenant automatically becomes `owner`;
+  everyone after that defaults to `member`. Tenants are otherwise fully
+  isolated — different data, different users, no crossover.
+- Tenants are resolved per-request by `src/middleware/tenantResolver.js`
+  (used by `/users/*`, `/customers/*`, `/opportunities/*`), either from an
+  `x-tenant-id` header (default) or a subdomain (`acme.yourapp.com`, via
+  `TENANT_RESOLUTION=subdomain`). `/tenants/*` routes instead resolve the
+  tenant from the URL itself (`src/middleware/loadTenantParam.js`).
+- JWTs embed `tenantId`. `requireAuth` rejects a token whose `tenantId`
+  doesn't match the resolved tenant.
 
-## How login works
+## How the permission system works
+
+Routes aren't gated by role directly — they're gated by **permission**
+(`resource:action` strings, e.g. `customers:delete`), and a role is just a
+named bundle of permissions that a tenant can customize. This is what makes
+things like "can members delete customers?" a configuration choice per
+tenant rather than a hardcoded rule.
+
+- `src/config/permissions.js` defines every permission and the **built-in
+  default** bundle for each role (`DEFAULT_ROLE_PERMISSIONS`). By default:
+  `owner` gets everything; `admin` gets full CRUD on customers/opportunities
+  plus member management and tenant updates; `member` gets create/read/update
+  on customers and opportunities, but not delete.
+- `src/models/RolePermissions.js` stores per-tenant **overrides**. If a
+  tenant hasn't customized a role, its built-in default applies. A tenant
+  owner can call `PUT /tenants/:id/role-permissions/:role` to replace a
+  role's permission set entirely — narrowing it (e.g. members lose
+  `customers:update`) or widening it (e.g. members gain `customers:delete`).
+- `src/middleware/requirePermission.js` is what routes actually use
+  (`requirePermission(PERMISSIONS.CUSTOMERS_DELETE)`). It looks up the
+  caller's role fresh from the repository and checks it against that
+  tenant's *effective* permission set (override, or default) — so a
+  permission change takes effect on the very next request, not after the
+  token expires.
+- A couple of things are **not** part of this overridable system on
+  purpose: deleting a tenant outright, and managing the permission matrix
+  itself. Both are checked via `requireRole(['owner'])` directly, so an
+  owner can never accidentally configure themselves out of their own
+  tenant.
+- `GET /tenants/:id/role-permissions/catalog` lists every permission key and
+  role name, so a frontend can build a permission-editor UI without
+  hardcoding the list. `GET /users/me/permissions` returns the *caller's*
+  effective role + permissions, handy for showing/hiding UI elements.
+
+## How login and sessions work
 
 1. Client hits `GET /auth/google?tenant=<slug>` (or `/auth/github?tenant=<slug>`).
 2. The tenant is looked up and encoded into the OAuth `state` param, so it
@@ -32,14 +69,65 @@ Built to be extended, not to be a finished product.
    callback decodes `state`, then calls `findOrCreateUser()`
    (`src/controllers/authController.js`) which:
    - looks up an existing user by `(tenantId, provider, providerId)`
-   - falls back to matching by `(tenantId, email)` — so logging in with a
-     second provider using the same email links to the same account
-   - creates a new user if neither matches
-4. The callback issues a JWT (`issueTokenForUser`) and returns it as JSON.
-   Swap this for a redirect to your frontend with the token in a query
-   param or fragment if you have a SPA.
-5. Subsequent API calls send `Authorization: Bearer <token>` plus
-   `x-tenant-id: <slug>`; `requireAuth` verifies both.
+   - falls back to matching by `(tenantId, email)` — links a second login
+     method to the same account, and is also how a pending invite (see
+     Membership below) gets activated on the invitee's first real login
+   - creates a new user if neither matches (`owner` if they're the first
+     member of the tenant, `member` otherwise)
+4. The callback returns `{ accessToken, refreshToken, tokenType, user }`.
+   `accessToken` is short-lived (`JWT_EXPIRES_IN`, default 15m);
+   `refreshToken` is long-lived (`REFRESH_TOKEN_EXPIRES_IN`, default 30d)
+   and opaque (stored server-side as a hash, never as a JWT).
+5. API calls send `Authorization: Bearer <accessToken>` plus
+   `x-tenant-id: <slug>`.
+6. When the access token expires, exchange the refresh token for a new pair:
+   `POST /auth/refresh { refreshToken }`. The old refresh token is revoked
+   as part of this (rotation) — reusing it afterward fails.
+7. `POST /auth/logout { refreshToken?, everywhere? }` (requires
+   `Authorization`) revokes the given refresh token, or every refresh token
+   for that user if `everywhere: true` ("log out all devices"). It also
+   blocklists the current access token's `jti` so it stops working
+   immediately instead of lingering until its natural expiry.
+
+## API reference
+
+| Method | Path | Auth | Notes |
+|---|---|---|---|
+| GET | `/health` | none | liveness check |
+| GET | `/auth/:provider?tenant=<slug>` | none | start OAuth (`google`, `github`) |
+| GET | `/auth/:provider/callback` | none | OAuth callback → `{accessToken, refreshToken, user}` |
+| POST | `/auth/refresh` | refresh token in body | rotates and returns a new pair |
+| POST | `/auth/logout` | Bearer | revokes refresh token(s) + blocklists access token |
+| POST | `/tenants` | none | create a tenant `{name, slug}` |
+| GET | `/tenants/:idOrSlug` | none | fetch a tenant |
+| PATCH | `/tenants/:idOrSlug` | Bearer, `tenant:update` | update `{name?, slug?}` |
+| DELETE | `/tenants/:idOrSlug` | Bearer, owner (fixed) | deletes tenant + all members/customers/opportunities |
+| GET | `/tenants/:idOrSlug/members` | Bearer | list members (active + invited) |
+| POST | `/tenants/:idOrSlug/members/invite` | Bearer, `members:invite` | invite by email `{email, role?}` |
+| DELETE | `/tenants/:idOrSlug/members/:userId` | Bearer, `members:remove` | remove a member (only owner removes owner) |
+| GET | `/tenants/:idOrSlug/role-permissions/catalog` | Bearer | list all permission keys + role names |
+| GET | `/tenants/:idOrSlug/role-permissions` | Bearer, owner/admin | effective permission matrix for the tenant |
+| PUT | `/tenants/:idOrSlug/role-permissions/:role` | Bearer, owner (fixed) | replace a role's permissions `{permissions: string[]}` |
+| DELETE | `/tenants/:idOrSlug/role-permissions/:role` | Bearer, owner (fixed) | revert a role to its built-in default |
+| GET | `/users/me` | Bearer + `x-tenant-id` | current user |
+| GET | `/users/me/permissions` | Bearer + `x-tenant-id` | current user's role + effective permissions |
+| GET | `/users` | Bearer + `x-tenant-id` | list users in tenant |
+| GET | `/users/:id` | Bearer + `x-tenant-id` | fetch a user |
+| PATCH | `/users/:id` | Bearer + `x-tenant-id` | self can edit displayName/avatarUrl; owner/admin can also edit role/status/others |
+| DELETE | `/users/:id` | Bearer + `x-tenant-id` | self can delete own account; owner/admin can remove others (only owner removes owner) |
+| GET | `/customers` | Bearer + `x-tenant-id`, `customers:read` | list customers |
+| GET | `/customers/:id` | Bearer + `x-tenant-id`, `customers:read` | fetch a customer |
+| GET | `/customers/:id/opportunities` | Bearer + `x-tenant-id`, `customers:read` | that customer's opportunities |
+| POST | `/customers` | Bearer + `x-tenant-id`, `customers:create` | create `{name, email?, phone?, company?, notes?}` |
+| PATCH | `/customers/:id` | Bearer + `x-tenant-id`, `customers:update` | update customer fields |
+| DELETE | `/customers/:id` | Bearer + `x-tenant-id`, `customers:delete` | delete + cascade-delete its opportunities |
+| GET | `/opportunities?customerId=` | Bearer + `x-tenant-id`, `opportunities:read` | list, optionally filtered to one customer |
+| GET | `/opportunities/:id` | Bearer + `x-tenant-id`, `opportunities:read` | fetch an opportunity |
+| POST | `/opportunities` | Bearer + `x-tenant-id`, `opportunities:create` | create `{customerId, name, stage?, amount?, currency?, closeDate?, notes?}` |
+| PATCH | `/opportunities/:id` | Bearer + `x-tenant-id`, `opportunities:update` | update opportunity fields |
+| DELETE | `/opportunities/:id` | Bearer + `x-tenant-id`, `opportunities:delete` | delete an opportunity |
+
+`stage` is one of `lead`, `qualified`, `proposal`, `won`, `lost` (default `lead`).
 
 ## Project layout
 
@@ -48,17 +136,29 @@ src/
   app.js                  Express app assembly (no listen — testable)
   server.js               Starts the app
   config/passport.js      Registers OAuth strategies
-  controllers/authController.js   findOrCreateUser + token issuance (unit-testable, no HTTP)
-  middleware/tenantResolver.js    Resolves req.tenant
-  middleware/auth.js              Verifies JWT, enforces tenant match
-  models/db.js             In-memory store (swap this for a real DB)
-  models/Tenant.js         Tenant repository
-  models/User.js           User repository (tenant-scoped)
-  routes/auth.js           OAuth init + callback routes
-  routes/tenant.js         Tenant CRUD (minimal)
-  routes/user.js           Protected user routes
-  utils/jwt.js             sign/verify
-  utils/oauthState.js      Encodes tenant context into OAuth `state`
+  config/permissions.js    Permission catalog + built-in default role→permission bundles
+  controllers/authController.js       findOrCreateUser, token issuance, refresh, logout
+  controllers/membershipController.js Invite / remove tenant members
+  middleware/tenantResolver.js        Resolves req.tenant from header/subdomain
+  middleware/loadTenantParam.js       Resolves req.tenant from a URL param
+  middleware/auth.js                  Verifies JWT, checks blocklist, enforces tenant match
+  middleware/requireRole.js           Role-gates a route (fixed roles, not overridable)
+  middleware/requirePermission.js     Permission-gates a route (per-tenant overridable)
+  models/db.js              In-memory store (swap this for a real DB)
+  models/Tenant.js          Tenant repository (create/find/update/remove)
+  models/User.js            User repository, tenant-scoped (create/update/delete/link)
+  models/Customer.js        Customer repository, tenant-scoped
+  models/Opportunity.js     Opportunity repository, tenant-scoped, linked to a customer
+  models/RolePermissions.js Per-tenant permission overrides on top of the defaults
+  models/RefreshToken.js    Refresh token repository (hashed at rest, rotated on use)
+  models/TokenBlocklist.js  Revoked access-token jtis (for logout)
+  routes/auth.js            OAuth init/callback, refresh, logout
+  routes/tenant.js          Tenant CRUD + membership invite/remove + permission management
+  routes/user.js            User CRUD (self-service + admin)
+  routes/customer.js        Customer CRUD (permission-gated)
+  routes/opportunity.js     Opportunity CRUD (permission-gated)
+  utils/jwt.js              sign/verify (adds a jti to every token)
+  utils/oauthState.js       Encodes tenant context into OAuth `state`
 tests/
   unit/                    Repository, middleware, controller, util tests
   integration/             Full-app route tests via supertest
@@ -100,8 +200,36 @@ curl -X POST localhost:3000/tenants -H 'Content-Type: application/json' \
 # 2. Start login (opens in browser, not curl)
 open "http://localhost:3000/auth/google?tenant=acme"
 
-# 3. After the redirect, you get { token, user }. Use it:
-curl localhost:3000/users/me -H "x-tenant-id: acme" -H "Authorization: Bearer <token>"
+# 3. After the redirect, you get { accessToken, refreshToken, user }. Use it:
+curl localhost:3000/users/me -H "x-tenant-id: acme" -H "Authorization: Bearer <accessToken>"
+
+# 4. When the access token expires, refresh it:
+curl -X POST localhost:3000/auth/refresh -H 'Content-Type: application/json' \
+  -d '{"refreshToken":"<refreshToken>"}'
+
+# 5. Log out (revokes the refresh token + blocklists the access token):
+curl -X POST localhost:3000/auth/logout \
+  -H "Authorization: Bearer <accessToken>" -H 'Content-Type: application/json' \
+  -d '{"refreshToken":"<refreshToken>"}'
+
+# 6. Invite a teammate before they've ever logged in (owner/admin only):
+curl -X POST localhost:3000/tenants/acme/members/invite \
+  -H "Authorization: Bearer <accessToken>" -H 'Content-Type: application/json' \
+  -d '{"email":"teammate@example.com","role":"member"}'
+
+# 7. Create a customer and an opportunity for them:
+curl -X POST localhost:3000/customers -H "x-tenant-id: acme" \
+  -H "Authorization: Bearer <accessToken>" -H 'Content-Type: application/json' \
+  -d '{"name":"Wayne Enterprises","email":"contact@wayne.com"}'
+
+curl -X POST localhost:3000/opportunities -H "x-tenant-id: acme" \
+  -H "Authorization: Bearer <accessToken>" -H 'Content-Type: application/json' \
+  -d '{"customerId":"<customerId>","name":"Batmobile deal","amount":250000,"stage":"qualified"}'
+
+# 8. Let members delete customers too, for this tenant (owner only):
+curl -X PUT localhost:3000/tenants/acme/role-permissions/member \
+  -H "Authorization: Bearer <accessToken>" -H 'Content-Type: application/json' \
+  -d '{"permissions":["customers:create","customers:read","customers:update","customers:delete","opportunities:create","opportunities:read","opportunities:update"]}'
 ```
 
 ## Adding another provider
@@ -114,23 +242,40 @@ curl localhost:3000/users/me -H "x-tenant-id: acme" -H "Authorization: Bearer <t
 3. Add `'<provider>': { scope: [...] }` to `SUPPORTED_PROVIDERS` in
    `src/routes/auth.js`.
 
-No other code needs to change — routing, tenant resolution, and JWT issuance
-are provider-agnostic.
+No other code needs to change — routing, tenant resolution, and token
+issuance are provider-agnostic.
 
 ## Swapping the in-memory store for a real database
 
-`src/models/db.js`, `Tenant.js`, and `User.js` are the only files that know
-data is in-memory. Replace their internals with calls to your ORM/driver of
-choice (Prisma, Sequelize, a raw driver, etc.) while keeping the same method
-signatures (`create`, `findById`, `findByProviderId`, `findByEmail`, ...),
-and nothing else in the app has to change.
+`src/models/db.js`, `Tenant.js`, `User.js`, `Customer.js`, `Opportunity.js`,
+`RolePermissions.js`, `RefreshToken.js`, and `TokenBlocklist.js` are the
+only files that know data is in-memory. Replace their internals with calls
+to your ORM/driver of choice (Prisma, Sequelize, a raw driver, etc.) while
+keeping the same method signatures, and nothing else in the app has to
+change. `RefreshToken` in particular should map cleanly to a real table
+(`tokenHash`, `tenantId`, `userId`, `expiresAt`, `revoked`); `TokenBlocklist`
+maps well to a Redis set with per-key TTL if you'd rather not use your
+primary DB for it. `RolePermissions` maps to a simple table keyed on
+`(tenantId, role)` with a `permissions` JSON/array column.
 
 ## Notes / things to harden before production
 
 - Tenant creation (`POST /tenants`) is wide open — gate it behind an admin
   role or invite flow.
-- Add refresh tokens / token revocation if you need logout-everywhere or
-  long-lived sessions.
-- Add rate limiting on `/auth/*`.
+- Add rate limiting on `/auth/*`, especially `/auth/refresh` and
+  `/auth/logout`.
 - The OAuth `state` param here only carries `tenantId` — for CSRF
   protection in production, also include and verify a per-request nonce.
+- Permission overrides are validated against the known permission catalog,
+  but there's no audit log of who changed a role's permissions or when --
+  worth adding if this ever governs something regulated.
+- Customers/opportunities are visible tenant-wide to anyone with read
+  access; there's no per-record ownership/assignment scoping (e.g. "reps
+  can only see their own accounts"). Add a `assignedTo` field and filter by
+  it in the repository if you need that.
+- Invite emails aren't actually sent anywhere yet — `POST
+  /tenants/:id/members/invite` just creates the pending record; wire up an
+  email provider to notify the invitee.
+- The in-memory `TokenBlocklist` and `refreshTokens` map never get swept —
+  fine for a demo, but a real deployment should periodically purge expired
+  entries (or rely on TTLs if you move this to Redis).

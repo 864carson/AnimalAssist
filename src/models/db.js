@@ -15,7 +15,16 @@ function createStore() {
     // composite index: `${tenantId}:${provider}:${providerId}` -> userId
     usersByProviderIndex: new Map(),
     // composite index: `${tenantId}:${email}` -> userId
-    usersByEmailIndex: new Map()
+    usersByEmailIndex: new Map(),
+    // tokenHash -> { tokenHash, tenantId, userId, createdAt, expiresAt, revoked }
+    refreshTokens: new Map(),
+    // jti -> { expiresAt } -- access tokens revoked before their natural expiry (logout)
+    tokenBlocklist: new Map(),
+    customers: new Map(), // id -> customer
+    opportunities: new Map(), // id -> opportunity
+    // `${tenantId}:${role}` -> string[] of permission keys, overriding the
+    // built-in default for that role within this tenant
+    rolePermissionOverrides: new Map()
   };
 }
 
